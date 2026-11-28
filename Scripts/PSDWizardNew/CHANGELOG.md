@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- The Summary page listed every value in the task sequence environment (skip flags, the numbered `DomainOUs` and `IntuneGroup` lists the dropdowns are built from, device information, `PSDDebug`, settings from `CustomSettings.ini`), not what the user selected. It now lists the values of the wizard's own fields on the pages that are shown (a skipped page and the read-only Readiness page are left out) and the chosen applications, with passwords masked. One function, `Get-PSDWizardSummaryRow`, builds it for both places that fill the list. The debug console still shows everything.
+- Changes in the wizard's text fields (for example the computer name) did not reach the wizard's settings or `TSEnv:` as they were typed. The handler that does this looked the controls up with `Get-Member` on the window, which does not list named controls, so it was never attached; it now uses the wizard's control list and skips values that did not change. The debug console's Wizard snapshot column now follows what is typed.
+- The debug console only refreshed when a tab was selected or Refresh was pressed. **Auto refresh** (on by default, every 2 seconds) keeps the open tab current as the user makes selections; a grid or log is only redrawn when it changed, so a selection or reading position is kept.
 - Upgrades now overwrite `PSDWizardNew.psm1` explicitly, so the wizard module is current after upgrading and regenerating boot media.
 - Application page **Select All** and **Select None** now update visible selections and exported `Applications###` values, while retaining mandatory applications.
 - Local `AdminPassword` values supplied by CustomSettings or TSEnv are now mirrored into the local administrator confirmation box, matching existing domain-password behavior.
@@ -22,9 +25,9 @@
   - the live `TSEnv:` variables next to the wizard's snapshot of them, flagging changed, new, removed and differing values (passwords are masked),
   - the lists the wizard built next to what `TSEnvList:` returns,
   - the wizard state (Task Sequence, applied keys, visible pages),
-  - the log, either of this wizard session or the PSD log file,
+  - the log files of the PSD log folder (`PSDStart.log`, `PSDWizardNew.log`, ...), picked by file name and shown in full with a filter,
   - a console that runs commands in the wizard's own session, with `$SyncHash` and `$Window` available.
-  The tabs refresh after every Task Sequence selection, and a snapshot of everything can be saved next to the PSD logs.
+  The tabs refresh after every Task Sequence selection. **Export logs...** copies all the deployment logs (the PSD log folder with the PSD, wizard and transcript logs, the task sequence logs, DISM, Panther and the Windows temp logs, from every fixed drive) and a debug snapshot to a network share (`\\server\share[\folder]`, with an optional user name and password) or a local folder, into a new `<computer name>_<date>_<time>` folder. Each source gets its own sub folder, and an `ExportManifest.txt` lists what was copied and what could not be read. The logs are on the WinPE RAM drive and are lost on restart, so they need to go to a share to be read. The files are staged locally first and the copy is checked, so an export that loses files fails instead of reporting success. The share is connected for the copy only and then disconnected, and is used by its UNC path (a PowerShell drive path was translated wrongly on WinPE, which produced empty folders). The path and user name are remembered for the next export, the password is not.
 - Busy overlay with a spinning ring while a Task Sequence selection is processed. The ring is drawn by a small window on its own thread so it keeps turning while the wizard is busy; the overlay falls back to a static ring if that window cannot start.
 - Keep the last wizard log entries in memory for the debug console.
 - Roles and Features page rebuilt on the native MDT `ServerManager.xml` (the format the Deployment Workbench and `ZTIOSRole.wsf` use), replacing the separate `Windows11Roles.xml` (removed):

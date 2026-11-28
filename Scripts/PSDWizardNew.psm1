@@ -2116,6 +2116,86 @@ Function Confirm-PSDWizardUserName {
     }
 }
 
+Function Get-PSDWizardSummaryRow {
+    <#
+    .SYNOPSIS
+        Builds the rows of the Summary page: what the user has selected in the wizard.
+    .DESCRIPTION
+        The values of the wizard's own fields (the TSEnv_* controls) on the pages that are shown, and the applications that were chosen
+        (Applications### and MandatoryApplications###). Everything else in the task sequence environment (skip flags, the numbered lists the
+        dropdowns are built from such as DomainOUs and IntuneGroup, device information, settings from CustomSettings.ini) is not a selection
+        and is left out; the debug console shows all of it. Passwords are masked.
+    .PARAMETER SyncHash
+        The wizard hashtable with UIElements, TSEnvSettings and the applications
+    .OUTPUTS
+        [pscustomobject[]] with Name and Value, sorted by name
+    .EXAMPLE
+        $listView.ItemsSource = Get-PSDWizardSummaryRow -SyncHash $SyncHash
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject[]])]
+    Param(
+        [Parameter(Mandatory=$true)]
+        [hashtable]$SyncHash
+    )
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    $secret = '(?i)(password|passwd|secret|credential)'
+    $apps = if ($SyncHash.ApplicationCatalog) { $SyncHash.ApplicationCatalog } else { $SyncHash.Applications }
+    $appLabel = {
+        param($guid)
+        $app = @($apps | Where-Object { $_.guid -eq $guid }) | Select-Object -First 1
+        if ($app) { "$($app.Name) [$guid]" } else { $guid }
+    }
+
+    foreach ($entry in @($SyncHash.UIElements.GetEnumerator() | Where-Object { $_.Key -like 'TSEnv_*' })) {
+        $name = ([string]$entry.Key) -replace '^TSEnv_', ''
+        # The applications are listed below, one row each
+        if ($name -eq 'Applications') { continue }
+        $control = $entry.Value
+
+        # A page that is skipped, or that only shows device information (Readiness), has no selections
+        $pane = $control
+        while ($pane -and $pane -isnot [System.Windows.Controls.TabItem]) { $pane = [System.Windows.LogicalTreeHelper]::GetParent($pane) }
+        if ($pane -and ($pane.Visibility -ne 'Visible' -or $pane.Name -eq '_wizReadiness')) { continue }
+
+        $value = $null
+        switch ($control.GetType().Name) {
+            'TextBox'     { $value = $control.Text }
+            'PasswordBox' { $value = $control.Password }
+            'ComboBox' {
+                $selected = $control.SelectedItem
+                if ($selected) {
+                    $value = if ($selected -is [string]) { $selected }
+                             elseif ($selected.PSObject.Properties['DisplayText']) { $selected.DisplayText }
+                             elseif ($selected.PSObject.Properties['Name']) { $selected.Name }
+                             else { $selected.ToString() }
+                }
+                else { $value = $control.Text }
+            }
+            'CheckBox'  { $value = if ($control.IsChecked -eq $true) { 'YES' } else { 'NO' } }
+            'Label'     { $value = $control.Content }
+            'TextBlock' { $value = $control.Text }
+            default {
+                if ($control.PSObject.Properties['Text']) { $value = $control.Text }
+                elseif ($control.PSObject.Properties['Content']) { $value = $control.Content }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$value)) { continue }
+        if ($name -match $secret) { $value = '********' }
+        $rows.Add([pscustomobject]@{ Name = $name; Value = [string]$value })
+    }
+
+    # The chosen applications are written as numbered properties, not fields
+    foreach ($key in @($SyncHash.TSEnvSettings.Keys | Where-Object { [string]$_ -match '^(Applications|MandatoryApplications)\d{3}$' })) {
+        $guid = [string]$SyncHash.TSEnvSettings[$key]
+        if ([string]::IsNullOrWhiteSpace($guid)) { continue }
+        $rows.Add([pscustomobject]@{ Name = [string]$key; Value = (& $appLabel $guid) })
+    }
+
+    return @($rows | Sort-Object Name)
+}
+
 Function Get-PSDWizardTSOSGUID {
     <#
     .SYNOPSIS
@@ -5198,39 +5278,77 @@ Function Get-PSDWizardDebugStateText {
     return ($lines -join "`r`n")
 }
 
+Function Get-PSDWizardDebugLogFile {
+    <#
+    .SYNOPSIS
+        Lists the log files in the PSD log folder, by file name, for the debug console's Log tab.
+    .OUTPUTS
+        [hashtable] of file name to full path (case-insensitive)
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    Param()
+
+    $files = @{}
+    $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($logPath) {
+        $folder = Split-Path -Parent $logPath
+        if ($folder -and (Test-Path -LiteralPath $folder)) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $folder -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                $files[$file.Name] = $file.FullName
+            }
+        }
+        # The current PSD log is listed even when the folder could not be read
+        if (-not $files.ContainsKey((Split-Path -Leaf $logPath)) -and (Test-Path -LiteralPath $logPath)) { $files[(Split-Path -Leaf $logPath)] = $logPath }
+    }
+    return $files
+}
+
 Function Get-PSDWizardDebugLogLine {
     <#
     .SYNOPSIS
-        Returns the log lines for the Log tab, either from this wizard session or from the PSD log file.
+        Returns the lines of a log file for the Log tab.
+    .DESCRIPTION
+        Reads the whole file (it is shared with the process that writes it). CMTrace entries are shown as time, level and message.
+        Without a log file (development mode, no logging started) the wizard's in-memory log is returned.
+    .PARAMETER Source
+        The log file name from Get-PSDWizardDebugLogFile
+    .PARAMETER Filter
+        Only lines containing this text
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
     Param(
         [Parameter(Mandatory=$false)]
-        [string]$Source = 'session',
+        [string]$Source = '',
 
         [Parameter(Mandatory=$false)]
         [string]$Filter = ''
     )
 
     $lines = @()
-    if ($Source -like 'PSD*') {
-        $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-        if ($logPath -and (Test-Path -LiteralPath $logPath)) {
-            $lines = @(Get-Content -LiteralPath $logPath -Tail 400 -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($_ -match '<!\[LOG\[(?<m>.*?)\]LOG\]!><time="(?<t>[^"]{8})[^"]*".*?type="(?<ty>\d)"') {
-                    $level = switch ($Matches['ty']) { '2' { 'WARN' } '3' { 'ERROR' } default { 'INFO' } }
-                    '{0} {1,-5} {2}' -f $Matches['t'], $level, $Matches['m']
-                }
-                else { $_ }
-            })
+    $logFile = $null
+    if ($Source) { $logFile = (Get-PSDWizardDebugLogFile)[$Source] }
+
+    if ($logFile) {
+        try {
+            $stream = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try { $text = (New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::Default)).ReadToEnd() }
+            finally { $stream.Dispose() }
+
+            $entries = [regex]::Matches($text, '<!\[LOG\[(?<m>.*?)\]LOG\]!><time="(?<t>[^"]{8})[^"]*"[^>]*?type="(?<ty>\d)"[^>]*>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+            if ($entries.Count -gt 0) {
+                $lines = @($entries | ForEach-Object {
+                    $level = switch ($_.Groups['ty'].Value) { '2' { 'WARN' } '3' { 'ERROR' } default { 'INFO' } }
+                    '{0} {1,-5} {2}' -f $_.Groups['t'].Value, $level, $_.Groups['m'].Value
+                })
+            }
+            else { $lines = @($text -split "\r?\n") }
         }
-        else {
-            $lines = @("The PSD log file was not found ($logPath).")
-        }
+        catch { $lines = @("The log file could not be read ($logFile): $($_.Exception.Message)") }
     }
     else {
-        $lines = @($script:PSDWizardLogBuffer | Select-Object -Last 400)
+        $lines = @($script:PSDWizardLogBuffer)
     }
 
     if (-not [string]::IsNullOrWhiteSpace($Filter)) {
@@ -5267,23 +5385,37 @@ Function Update-PSDWizardDebugConsole {
                     ([string]::IsNullOrWhiteSpace($filter) -or $_.Name -like "*$filter*" -or $_.Live -like "*$filter*" -or $_.Snapshot -like "*$filter*") -and
                     (-not $ctx.OnlyChanged.IsChecked -or $_.State)
                 })
-                $ctx.VariableGrid.ItemsSource = $rows
+                # Only rebind the grid when something changed, so a selection or scroll position is not lost on an automatic refresh
+                $signature = ($rows | ForEach-Object { '{0}={1}|{2}|{3}' -f $_.Name, $_.Live, $_.Snapshot, $_.State }) -join "`n"
+                if ($signature -ne $ctx.SignatureVariables) {
+                    $ctx.VariableGrid.ItemsSource = $rows
+                    $ctx.SignatureVariables = $signature
+                }
                 $ctx.Status.Text = "$($rows.Count) of $($variableRows.Count) variables, $(@($variableRows | Where-Object State).Count) changed or differing"
             }
             'tabLists' {
                 $rows = @(Get-PSDWizardDebugListRow -SyncHash $SyncHash)
-                $ctx.ListGrid.ItemsSource = $rows
+                $signature = ($rows | ForEach-Object { '{0}={1}|{2}|{3}|{4}' -f $_.List, $_.Wizard, $_.Drive, $_.Values, $_.State }) -join "`n"
+                if ($signature -ne $ctx.SignatureLists) { $ctx.ListGrid.ItemsSource = $rows; $ctx.SignatureLists = $signature }
                 $ctx.Status.Text = "$($rows.Count) lists"
             }
             'tabState' {
-                $ctx.StateText.Text = Get-PSDWizardDebugStateText -SyncHash $SyncHash
+                $text = Get-PSDWizardDebugStateText -SyncHash $SyncHash
+                if ($text -ne $ctx.StateText.Text) { $ctx.StateText.Text = $text }
                 $ctx.Status.Text = 'Wizard state'
             }
             'tabLog' {
                 $lines = @(Get-PSDWizardDebugLogLine -Source ([string]$ctx.LogSource.SelectedItem) -Filter $ctx.LogFilter.Text)
-                $ctx.LogText.Text = $lines -join "`r`n"
-                $ctx.LogText.ScrollToEnd()
-                $ctx.Status.Text = "$($lines.Count) log lines"
+                $text = $lines -join "`r`n"
+                # Only touch the text when the log changed, and follow the end only when the reader is at the end
+                if ($text -ne $ctx.LogText.Text) {
+                    $box = $ctx.LogText
+                    $atEnd = ($box.ExtentHeight -le 0) -or (($box.VerticalOffset + $box.ViewportHeight) -ge ($box.ExtentHeight - 2))
+                    $offset = $box.VerticalOffset
+                    $box.Text = $text
+                    if ($atEnd) { $box.ScrollToEnd() } else { $box.ScrollToVerticalOffset($offset) }
+                }
+                $ctx.Status.Text = "$($lines.Count) log lines in $($ctx.LogSource.SelectedItem)"
             }
             default {
                 $ctx.Status.Text = 'Run a command in the wizard session. $SyncHash is the wizard state, $Window the wizard window.'
@@ -5340,19 +5472,26 @@ Function Invoke-PSDWizardDebugCommand {
 Function Save-PSDWizardDebugSnapshot {
     <#
     .SYNOPSIS
-        Writes the variables, lists, wizard state and log of the debug console to a text file next to the PSD logs.
+        Writes the variables, lists, wizard state and log of the debug console to a text file.
+    .PARAMETER Folder
+        Where to write the file. Defaults to the PSD log folder.
     .OUTPUTS
         [string] The path of the snapshot
     #>
     [CmdletBinding()]
     [OutputType([string])]
-    Param()
+    Param(
+        [Parameter(Mandatory=$false)]
+        [string]$Folder
+    )
 
     $SyncHash = $script:PSDWizardSyncHash
-    $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
-    $folder = if ($logPath) { Split-Path -Parent $logPath } else { $env:TEMP }
-    if ([string]::IsNullOrWhiteSpace($folder) -or -not (Test-Path -LiteralPath $folder)) { $folder = $env:TEMP }
-    $path = Join-Path $folder ('PSDWizard_Debug_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))
+    if ([string]::IsNullOrWhiteSpace($Folder)) {
+        $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $Folder = if ($logPath) { Split-Path -Parent $logPath } else { $env:TEMP }
+        if ([string]::IsNullOrWhiteSpace($Folder) -or -not (Test-Path -LiteralPath $Folder)) { $Folder = $env:TEMP }
+    }
+    $path = Join-Path $Folder ('PSDWizard_Debug_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))
 
     $sections = @()
     $sections += '===== Wizard state ====='
@@ -5362,11 +5501,252 @@ Function Save-PSDWizardDebugSnapshot {
     $sections += (Get-PSDWizardDebugListRow -SyncHash $SyncHash | Format-Table List, Wizard, Drive, State, Values -AutoSize -Wrap | Out-String -Width 250)
     $sections += '===== TSEnv: variables ====='
     $sections += (Get-PSDWizardDebugVariableRow -SyncHash $SyncHash | Format-Table Name, Live, Snapshot, State -AutoSize -Wrap | Out-String -Width 250)
-    $sections += '===== Wizard log (this session) ====='
+    $sections += '===== Wizard log (in memory) ====='
     $sections += (Get-PSDWizardDebugLogLine -Source 'session') -join "`r`n"
 
     Set-Content -LiteralPath $path -Value ($sections -join "`r`n") -Encoding UTF8
     return $path
+}
+
+Function Get-PSDWizardLogExportSource {
+    <#
+    .SYNOPSIS
+        Lists the folders that hold the logs of a deployment, for the log export.
+    .DESCRIPTION
+        The PSD log folder, the task sequence log folder (_SMSTSLogPath) and the usual places on every fixed drive: the MDT and task sequence logs
+        (MININT\SMSOSD\OSDLOGS, _SMSTaskSequence\Logs, Windows\Temp\SMSTSLog, Windows\Temp\DeploymentLogs), DISM, Panther and the Windows\Temp logs.
+        Only folders that exist are returned, each once.
+    .OUTPUTS
+        [pscustomobject[]] with Path and Recurse
+    #>
+    [CmdletBinding()]
+    Param()
+
+    $sources = New-Object System.Collections.Generic.List[object]
+    $seen = @{}
+    $add = {
+        param($path, $recurse)
+        if ([string]::IsNullOrWhiteSpace($path)) { return }
+        $key = $path.TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key) -or -not (Test-Path -LiteralPath $path -PathType Container)) { return }
+        $seen[$key] = $true
+        $sources.Add([pscustomobject]@{ Path = $path.TrimEnd('\'); Recurse = $recurse })
+    }
+
+    $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($logPath) { & $add (Split-Path -Parent $logPath) $true }
+    foreach ($name in '_SMSTSLogPath', 'LogPath') {
+        try { & $add ([string](Get-Item -Path "TSEnv:\$name" -ErrorAction Stop).Value) $true } catch { }
+    }
+
+    $relative = @(
+        @('MININT\SMSOSD\OSDLOGS', $true), @('_SMSTaskSequence\Logs', $true), @('Windows\Temp\SMSTSLog', $true), @('Windows\Temp\DeploymentLogs', $true),
+        @('Windows\Logs\DISM', $true), @('Windows\Panther', $true), @('Windows\Temp', $false)
+    )
+    foreach ($drive in @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })) {
+        foreach ($item in $relative) { & $add (Join-Path $drive.RootDirectory.FullName $item[0]) $item[1] }
+    }
+    return $sources.ToArray()
+}
+
+Function Export-PSDWizardDebugLog {
+    <#
+    .SYNOPSIS
+        Copies all the deployment log files and a debug snapshot to a network share or folder.
+    .DESCRIPTION
+        The logs live on the WinPE RAM drive (X:), which is gone after the machine restarts, so they are copied to a share where they can be read.
+        Every log folder from Get-PSDWizardLogExportSource is collected (*.log and *.txt, so the PSD log, the wizard log, transcripts, the task
+        sequence logs, DISM and Panther logs), each into its own sub folder so names never collide, together with an ExportManifest.txt that lists
+        what was copied and what could not be read. The files are staged on the local drive first (the logs are still being written, so they are read
+        with sharing allowed) and then copied with the file system provider, which also works with the drive that is connected for a share.
+        The copy is checked: it fails when fewer files arrived than were staged.
+        A share (\\server\share[\folder]) is connected with the given credentials for the copy and disconnected afterwards; without credentials
+        the current session is used. A path that is not a share is used as it is. Everything goes into a folder named after the computer and
+        the time, so exports from several machines do not mix.
+    .PARAMETER Destination
+        \\server\share, \\server\share\folder or a local path
+    .PARAMETER Credential
+        Account for the share
+    .OUTPUTS
+        [pscustomobject] with Folder (where the files are), Files (how many were copied) and Failed (how many could not be read)
+    .EXAMPLE
+        Export-PSDWizardDebugLog -Destination '\\server\logs$\PSD' -Credential (Get-Credential)
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    Param(
+        [Parameter(Mandatory=$true)]
+        [string]$Destination,
+
+        [Parameter(Mandatory=$false)]
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    $FunctionName = $MyInvocation.MyCommand.Name
+    $Destination = $Destination.Trim().TrimEnd('\')
+    $driveName = 'PSDLogExport'
+    $mapped = $false
+    $stage = Join-Path $env:TEMP ('PSDLogExport_{0:yyyyMMdd_HHmmss}' -f (Get-Date))
+
+    try {
+        # Stage everything locally first
+        $null = New-Item -Path $stage -ItemType Directory -Force -ErrorAction Stop
+        $manifest = New-Object System.Collections.Generic.List[string]
+        $copied = 0
+        $failed = 0
+        foreach ($source in @(Get-PSDWizardLogExportSource)) {
+            $label = ($source.Path -replace '[:\\]+', '_').Trim('_')
+            $files = @(Get-ChildItem -LiteralPath $source.Path -File -Force -Recurse:$source.Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.txt' })
+            foreach ($file in $files) {
+                $relativePath = $file.FullName.Substring($source.Path.Length).TrimStart('\')
+                $target = Join-Path (Join-Path $stage $label) $relativePath
+                try {
+                    $null = New-Item -Path (Split-Path -Parent $target) -ItemType Directory -Force -ErrorAction Stop
+                    $in = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    try {
+                        $out = [System.IO.File]::Create($target)
+                        try { $in.CopyTo($out) } finally { $out.Dispose() }
+                    }
+                    finally { $in.Dispose() }
+                    $copied++
+                    $manifest.Add("OK      $($file.FullName)  ->  $label\$relativePath")
+                }
+                catch {
+                    $failed++
+                    $manifest.Add("FAILED  $($file.FullName)  :  $($_.Exception.Message)")
+                    Write-PSDWizardLog -Message "Unable to export '$($file.FullName)': $($_.Exception.Message)" -LogLevel 2 -Component $FunctionName
+                }
+            }
+        }
+        $null = Save-PSDWizardDebugSnapshot -Folder $stage
+        $copied++
+        $manifest.Insert(0, ("Exported {0:yyyy-MM-dd HH:mm:ss} from {1}: {2} files, {3} could not be read" -f (Get-Date), $env:COMPUTERNAME, $copied, $failed))
+        Set-Content -LiteralPath (Join-Path $stage 'ExportManifest.txt') -Value $manifest -Encoding UTF8
+        $stagedCount = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force).Count
+
+        # Connect the share with the credentials. The connection belongs to the logon session, so the share is then used by its plain UNC path:
+        # the drive path (PSDLogExport:\...) is translated wrongly by some WinPE builds (it repeats the share root in the path)
+        if ($Destination -match '^\\\\(?<server>[^\\]+)\\(?<share>[^\\]+)(?:\\(?<sub>.*))?$') {
+            if ($Credential) {
+                $shareRoot = '\\{0}\{1}' -f $Matches['server'], $Matches['share']
+                if (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue) { Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue }
+                try {
+                    $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root $shareRoot -Credential $Credential -ErrorAction Stop
+                    $mapped = $true
+                    Write-PSDWizardLog -Message "Connected to $shareRoot as $($Credential.UserName)" -Component $FunctionName
+                }
+                catch {
+                    # Windows allows one set of credentials per server: when this machine is already connected, that connection is used
+                    $connectError = $_.Exception.Message
+                    Write-PSDWizardLog -Message "Could not connect to $shareRoot as $($Credential.UserName): $connectError" -LogLevel 2 -Component $FunctionName
+                    if (-not (Test-Path -LiteralPath $shareRoot)) { throw "Could not connect to $shareRoot as $($Credential.UserName): $connectError" }
+                }
+            }
+        }
+        elseif ($Destination -match '^\\\\') {
+            throw "'$Destination' is not a valid share path. Use \\server\share or \\server\share\folder."
+        }
+
+        $targetFolder = Join-Path $Destination ('{0}_{1:yyyyMMdd_HHmmss}' -f $env:COMPUTERNAME, (Get-Date))
+        $null = New-Item -Path $targetFolder -ItemType Directory -Force -ErrorAction Stop
+        Copy-Item -Path (Join-Path $stage '*') -Destination $targetFolder -Recurse -Force -ErrorAction Stop
+
+        $arrived = @(Get-ChildItem -LiteralPath $targetFolder -Recurse -File -Force -ErrorAction Stop).Count
+        if ($arrived -lt $stagedCount) { throw "Only $arrived of $stagedCount files arrived at '$Destination'. Check the permissions of the share." }
+
+        $shown = $targetFolder
+        Write-PSDWizardLog -Message "Exported $arrived files to $shown ($failed could not be read)" -Component $FunctionName
+        return [pscustomobject]@{ Folder = $shown; Files = $arrived; Failed = $failed }
+    }
+    finally {
+        if ($mapped) { Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+Function Show-PSDWizardExportDialog {
+    <#
+    .SYNOPSIS
+        Asks where to export the logs, and exports them.
+    .DESCRIPTION
+        Takes a share or folder and, for a share, an optional user name and password. A failed export keeps the dialog open with the reason, so
+        the path or credentials can be corrected. The path and user name are remembered for the next export; the password is not.
+    #>
+    [CmdletBinding()]
+    Param()
+
+    $SyncHash = $script:PSDWizardSyncHash
+    $ctx = $SyncHash.DebugConsole
+    if (-not $ctx) { return }
+    if (-not $ctx.Export) { $ctx.Export = @{ Path = ''; User = '' } }
+
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Export logs" Width="520" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="12">
+    <StackPanel Margin="14">
+        <TextBlock TextWrapping="Wrap" Margin="0,0,0,10" Text="Copies all the deployment logs (PSD, wizard, task sequence, DISM, Panther and the Windows temp logs) and a debug snapshot into a new folder (computer name and time) at this location, each source in its own sub folder with an ExportManifest.txt. The logs are on the WinPE drive and are lost when the machine restarts."/>
+        <TextBlock Text="Network path or folder"/>
+        <TextBox x:Name="txtPath" Margin="0,2,0,8" ToolTip="\\server\share, \\server\share\folder, or a local folder"/>
+        <TextBlock Text="User name (DOMAIN\user, optional)"/>
+        <TextBox x:Name="txtUser" Margin="0,2,0,8"/>
+        <TextBlock Text="Password"/>
+        <PasswordBox x:Name="txtPassword" Margin="0,2,0,8"/>
+        <TextBlock x:Name="txtResult" TextWrapping="Wrap" MinHeight="32" Margin="0,0,0,8"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="btnExport" Content="Export" Width="90" Margin="0,0,8,0" IsDefault="True"/>
+            <Button x:Name="btnCancel" Content="Close" Width="90" IsCancel="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+'@
+    $dialog = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$xaml)))
+    $dialog.Owner = $ctx.Window
+    $ctx.ExportDialog = $dialog
+
+    $path = $dialog.FindName('txtPath'); $user = $dialog.FindName('txtUser'); $password = $dialog.FindName('txtPassword')
+    $result = $dialog.FindName('txtResult'); $export = $dialog.FindName('btnExport')
+    $path.Text = $ctx.Export.Path
+    $user.Text = $ctx.Export.User
+    $path.Focus() | Out-Null
+
+    $export.Add_Click({
+        $dlg = $script:PSDWizardSyncHash.DebugConsole.ExportDialog
+        $pathBox = $dlg.FindName('txtPath'); $userBox = $dlg.FindName('txtUser'); $passwordBox = $dlg.FindName('txtPassword'); $resultText = $dlg.FindName('txtResult')
+        $resultText.Foreground = [System.Windows.Media.Brushes]::Black
+        if ([string]::IsNullOrWhiteSpace($pathBox.Text)) {
+            $resultText.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $resultText.Text = 'Enter a network path or folder.'
+            return
+        }
+        $resultText.Text = 'Exporting...'
+        $dlg.Cursor = [System.Windows.Input.Cursors]::Wait
+        # Let the message show before a slow connection blocks the window
+        $dlg.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+        try {
+            $credential = $null
+            if (-not [string]::IsNullOrWhiteSpace($userBox.Text)) {
+                $credential = New-Object System.Management.Automation.PSCredential ($userBox.Text.Trim(), $passwordBox.SecurePassword)
+            }
+            $exported = Export-PSDWizardDebugLog -Destination $pathBox.Text -Credential $credential
+            $script:PSDWizardSyncHash.DebugConsole.Export = @{ Path = $pathBox.Text; User = $userBox.Text }
+            $summary = "Exported $($exported.Files) files to $($exported.Folder)"
+            if ($exported.Failed -gt 0) { $summary += ". $($exported.Failed) could not be read, see ExportManifest.txt" }
+            $script:PSDWizardSyncHash.DebugConsole.Status.Text = $summary
+            $resultText.Text = $summary
+            $passwordBox.Clear()
+        }
+        catch {
+            $resultText.Foreground = [System.Windows.Media.Brushes]::Firebrick
+            $resultText.Text = "Export failed: $($_.Exception.Message)"
+            Write-PSDWizardLog -Message "Log export to '$($pathBox.Text)' failed: $($_.Exception.Message)" -LogLevel 2 -Component 'Export-PSDWizardDebugLog'
+        }
+        finally { $dlg.Cursor = $null }
+    })
+
+    [void]$dialog.ShowDialog()
+    $ctx.ExportDialog = $null
 }
 
 Function Show-PSDWizardDebugConsole {
@@ -5399,7 +5779,8 @@ Function Show-PSDWizardDebugConsole {
         <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
             <Button x:Name="btnRefresh" Content="Refresh" Width="80" Margin="0,0,6,0"/>
             <Button x:Name="btnClearChanges" Content="Clear changes" Width="100" Margin="0,0,6,0"/>
-            <Button x:Name="btnSave" Content="Save snapshot" Width="100" Margin="0,0,10,0"/>
+            <Button x:Name="btnSave" Content="Export logs..." Width="100" Margin="0,0,10,0"/>
+            <CheckBox x:Name="chkAutoRefresh" Content="Auto refresh" IsChecked="True" VerticalAlignment="Center" Margin="0,0,10,0" ToolTip="Refreshes the open tab every 2 seconds, so it follows what is selected in the wizard"/>
             <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Foreground="Gray"/>
         </StackPanel>
         <TabControl x:Name="tabs" Margin="6,0,6,6">
@@ -5437,10 +5818,7 @@ Function Show-PSDWizardDebugConsole {
             <TabItem Header="Log" x:Name="tabLog">
                 <DockPanel>
                     <DockPanel DockPanel.Dock="Top" Margin="0,6">
-                        <ComboBox x:Name="cmbLogSource" DockPanel.Dock="Right" Width="190" Margin="8,0,0,0">
-                            <ComboBoxItem Content="This wizard session" IsSelected="True"/>
-                            <ComboBoxItem Content="PSD log file (tail)"/>
-                        </ComboBox>
+                        <ComboBox x:Name="cmbLogSource" DockPanel.Dock="Right" Width="230" Margin="8,0,0,0"/>
                         <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,6,0"/>
                         <TextBox x:Name="txtLogFilter"/>
                     </DockPanel>
@@ -5487,6 +5865,7 @@ Function Show-PSDWizardDebugConsole {
             LogText        = $window.FindName('txtLog')
             LogFilter      = $window.FindName('txtLogFilter')
             LogSource      = $window.FindName('cmbLogSource')
+            AutoRefresh    = $window.FindName('chkAutoRefresh')
             Output         = $window.FindName('txtOutput')
             Input          = $window.FindName('txtInput')
             Baseline       = $null
@@ -5496,15 +5875,19 @@ Function Show-PSDWizardDebugConsole {
         }
         $ctx = $SyncHash.DebugConsole
 
+        # The log files of the PSD log folder, by file name; the wizard's own log is selected first
+        $logFiles = Get-PSDWizardDebugLogFile
+        foreach ($name in $logFiles.Keys | Sort-Object) { [void]$ctx.LogSource.Items.Add($name) }
+        if ($ctx.LogSource.Items.Count -eq 0) { [void]$ctx.LogSource.Items.Add('PSDWizardNew.log (in memory)') }
+        $ctx.LogSource.SelectedItem = @($ctx.LogSource.Items | Where-Object { $_ -ieq 'PSDWizardNew.log' } | Select-Object -First 1)[0]
+        if (-not $ctx.LogSource.SelectedItem) { $ctx.LogSource.SelectedIndex = 0 }
+
         $window.FindName('btnRefresh').Add_Click({ Update-PSDWizardDebugConsole })
         $window.FindName('btnClearChanges').Add_Click({
             $script:PSDWizardSyncHash.DebugConsole.Changes = @{}
             Update-PSDWizardDebugConsole
         })
-        $window.FindName('btnSave').Add_Click({
-            $savedPath = Save-PSDWizardDebugSnapshot
-            $script:PSDWizardSyncHash.DebugConsole.Status.Text = "Saved $savedPath"
-        })
+        $window.FindName('btnSave').Add_Click({ Show-PSDWizardExportDialog })
         $ctx.Tabs.Add_SelectionChanged({
             param($sender, $e)
             # Selection events of controls inside a tab bubble up, only react to the tab itself
@@ -5563,11 +5946,27 @@ Function Show-PSDWizardDebugConsole {
             $console.Input.Focus() | Out-Null
         })
         $window.FindName('btnClearOutput').Add_Click({ $script:PSDWizardSyncHash.DebugConsole.Output.Clear() })
-        $window.Add_Closed({ $script:PSDWizardSyncHash.DebugConsole = $null })
+        $window.Add_Closed({
+            $console = $script:PSDWizardSyncHash.DebugConsole
+            if ($console -and $console.AutoRefreshTimer) { $console.AutoRefreshTimer.Stop() }
+            $script:PSDWizardSyncHash.DebugConsole = $null
+        })
 
         $ctx.Output.Text = ("Commands run in the wizard session, so TSEnv: and TSEnvList: show what the wizard sees.`r`n" +
             "`$SyncHash is the wizard state and `$Window the wizard window. Examples:`r`n" +
             "  Get-ChildItem tsenv: | Sort-Object Name`r`n  (Get-Item tsenvlist:DomainOUs).Value`r`n  `$SyncHash.TSEnvLists`r`n`r`n")
+
+        # Follows what the user selects in the wizard: the open tab is refreshed every 2 seconds
+        $ctx.AutoRefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $ctx.AutoRefreshTimer.Interval = [TimeSpan]::FromSeconds(2)
+        $ctx.AutoRefreshTimer.Add_Tick({
+            $console = $script:PSDWizardSyncHash.DebugConsole
+            # Not while the export dialog is open or while a command is being typed in the console tab
+            if ($console -and $console.Window.IsVisible -and $console.AutoRefresh.IsChecked -and -not $console.ExportDialog -and ([string]$console.Tabs.SelectedItem.Name) -ne 'tabConsole') {
+                Update-PSDWizardDebugConsole
+            }
+        })
+        $ctx.AutoRefreshTimer.Start()
 
         $window.Add_ContentRendered({ Update-PSDWizardDebugConsole })
         $window.Show()
@@ -6930,137 +7329,12 @@ Function Invoke-PSDWizard {
                         # Clear existing items (just set ItemsSource to null, don't call .Items.Clear())
                         $tsenvListView.ItemsSource = $null
 
-                        # Collect TSEnv properties from UI controls only (not entire TSEnv)
-                        # This matches the old behavior: only show what user set in the wizard
-                        $tsenvSummaryData = @()
-
                         try {
-                            # Find all TSEnv_* controls from SyncHash.UIElements
-                            if ($SyncHash.UIElements) {
-                                $tsenvControls = $SyncHash.UIElements.GetEnumerator() | Where-Object { $_.Key -like 'TSEnv_*' }
-
-                                foreach ($item in $tsenvControls) {
-                                    $control = $item.Value
-                                    $propertyName = $item.Key -replace '^TSEnv_', ''
-                                    $value = $null
-
-                                    # Get value based on control type
-                                    switch ($control.GetType().Name) {
-                                        'TextBox' {
-                                            $value = $control.Text
-                                        }
-                                        'PasswordBox' {
-                                            $value = '********'  # Don't show actual password
-                                        }
-                                        'ComboBox' {
-                                            if ($control.SelectedItem) {
-                                                # If object, try to get a string representation
-                                                if ($control.SelectedItem -is [string]) {
-                                                    $value = $control.SelectedItem
-                                                }
-                                                elseif ($control.SelectedItem.PSObject.Properties['DisplayText']) {
-                                                    $value = $control.SelectedItem.DisplayText
-                                                }
-                                                elseif ($control.SelectedItem.PSObject.Properties['Name']) {
-                                                    $value = $control.SelectedItem.Name
-                                                }
-                                                else {
-                                                    $value = $control.SelectedItem.ToString()
-                                                }
-                                            }
-                                            else {
-                                                $value = $control.Text
-                                            }
-                                        }
-                                        'CheckBox' {
-                                            $value = if ($control.IsChecked -eq $true) { 'YES' } else { 'NO' }
-                                        }
-                                        'Label' {
-                                            $value = $control.Content
-                                        }
-                                        'TextBlock' {
-                                            $value = $control.Text
-                                        }
-                                        default {
-                                            # Try to get a value anyway
-                                            if ($control.PSObject.Properties['Text']) {
-                                                $value = $control.Text
-                                            }
-                                            elseif ($control.PSObject.Properties['Content']) {
-                                                $value = $control.Content
-                                            }
-                                        }
-                                    }
-
-                                    # Only add if value is not null or empty
-                                    if (-not [string]::IsNullOrWhiteSpace($value)) {
-                                        # Special handling for Applications - show names instead of GUIDs
-                                        if ($propertyName -match '^(Applications|MandatoryApplications)\d{3}$' -and $SyncHash.Applications) {
-                                            # Look up the application name from GUID
-                                            $appGuid = $value
-                                            $app = $SyncHash.Applications | Where-Object { $_.guid -eq $appGuid } | Select-Object -First 1
-                                            if ($app) {
-                                                $value = "$($app.Name) [$appGuid]"
-                                            }
-                                        }
-
-                                        $tsenvSummaryData += [PSCustomObject]@{
-                                            Name = $propertyName
-                                            Value = $value
-                                        }
-                                    }
-                                }
-                            }
-                            else {
-                                Write-PSDWizardLog -Message "SyncHash.UIElements not available, cannot populate summary" -LogLevel 2 -Component 'Invoke-PSDWizard'
-                            }
-
-                            # Also add properties from TSEnvSettings that aren't controls (like Applications###)
-                            if ($SyncHash.TSEnvSettings) {
-                                foreach ($key in $SyncHash.TSEnvSettings.Keys) {
-                                    # Skip if already added from UI control
-                                    if ($tsenvSummaryData | Where-Object { $_.Name -eq $key }) {
-                                        continue
-                                    }
-
-                                    $value = $SyncHash.TSEnvSettings[$key]
-
-                                    # Handle arrays (like IPAddress, DefaultGateway)
-                                    if ($value -is [array]) {
-                                        $value = $value -join ', '
-                                    }
-
-                                    # Never expose password or credential values in the Summary ListView.
-                                    if ([string]$key -match '(?i)(password|passwd|secret|credential)') {
-                                        $value = '********'
-                                    }
-
-                                    # Only add if value is not null or empty
-                                    if (-not [string]::IsNullOrWhiteSpace($value)) {
-                                        # Special handling for Applications - show names instead of GUIDs
-                                        if ($key -match '^(Applications|MandatoryApplications)\d{3}$' -and $SyncHash.Applications) {
-                                            # Look up the application name from GUID
-                                            $appGuid = $value
-                                            $app = $SyncHash.Applications | Where-Object { $_.guid -eq $appGuid } | Select-Object -First 1
-                                            if ($app) {
-                                                $value = "$($app.Name) [$appGuid]"
-                                            }
-                                        }
-
-                                        $tsenvSummaryData += [PSCustomObject]@{
-                                            Name = $key
-                                            Value = $value
-                                        }
-                                    }
-                                }
-                            }
-
-                            # Sort by property name
-                            $tsenvSummaryData = $tsenvSummaryData | Sort-Object Name
-
-                            # Populate the ListView
+                            # Only what was selected in the wizard (the pages' own fields and the chosen applications), not the whole TSEnv:
+                            # the debug console shows everything
+                            $tsenvSummaryData = @(Get-PSDWizardSummaryRow -SyncHash $SyncHash)
                             $tsenvListView.ItemsSource = $tsenvSummaryData
-                            Write-PSDWizardLog -Message "Refreshed TSEnv ListView with $($tsenvSummaryData.Count) properties from UI controls" -Component 'Invoke-PSDWizard'
+                            Write-PSDWizardLog -Message "Refreshed the summary with $($tsenvSummaryData.Count) selected settings" -Component 'Invoke-PSDWizard'
                         }
                         catch {
                             Write-PSDWizardLog -Message "Error refreshing TSEnv ListView: $($_.Exception.Message)" -LogLevel 2 -Component 'Invoke-PSDWizard'
@@ -7228,16 +7502,13 @@ Function Initialize-PSDWizardData {
             Write-PSDWizardLog -Message "No TSEnvSettings in SyncHash" -LogLevel 1 -Component $FunctionName
         }
 
-        # Add TextChanged event handlers to all TSEnv_ fields to sync changes back to TSEnvSettings
+        # Add TextChanged event handlers to all TSEnv_ text boxes to sync changes back to TSEnvSettings (and TSEnv:) as the user types.
+        # The controls come from UIElements: named controls are not properties of the window, so a Get-Member on it finds none.
         if ($SyncHash.TSEnvSettings) {
             $tsenvFieldCount = 0
 
-            # Get all controls with names starting with TSEnv_
-            $allControls = $Window | Get-Member -MemberType Property | Where-Object { $_.Name -match '^TSEnv_' }
-
-            foreach ($controlProperty in $allControls) {
-                $controlName = $controlProperty.Name
-                $control = $Window.$controlName
+            foreach ($entry in @($SyncHash.UIElements.GetEnumerator() | Where-Object { $_.Key -like 'TSEnv_*' })) {
+                $control = $entry.Value
 
                 if ($control -and $control.GetType().Name -eq 'TextBox') {
                     # Add TextChanged event to sync back to TSEnvSettings
@@ -7245,6 +7516,9 @@ Function Initialize-PSDWizardData {
                         param($sender, $e)
                         $fieldName = $sender.Name -replace '^TSEnv_', ''
                         $newValue = $sender.Text
+
+                        # Nothing to do when the value is already what the wizard has
+                        if ($SyncHash.TSEnvSettings -and [string]$SyncHash.TSEnvSettings[$fieldName] -ceq [string]$newValue) { return }
 
                         # Update SyncHash for development mode
                         if ($SyncHash.TSEnvSettings) {
@@ -8934,61 +9208,16 @@ SelectedItem
         }
         #endregion TargetDisk Page Population
 
-        # Dynamically populate TSEnv ListView on Ready/Summary page with all TSEnv properties
+        # Populate the Summary list the same way it is refreshed when the page is shown: only what was selected in the wizard
         $tsenvListView = $Window.FindName('TSEnv')
         if ($tsenvListView) {
             Write-PSDWizardLog -Message "Found TSEnv ListView control for Summary page" -Component $FunctionName
-
-            # Clear any existing items (just set ItemsSource to null, don't call .Items.Clear())
             $tsenvListView.ItemsSource = $null
 
-            # Collect all TSEnv properties
-            $tsenvSummaryData = @()
-
             if ($SyncHash.TSEnvSettings) {
-                # Get all TSEnv properties and sort by name
-                $sortedProperties = $SyncHash.TSEnvSettings.GetEnumerator() | Sort-Object Name
-
-                foreach ($property in $sortedProperties) {
-                    $name = $property.Key
-                    $value = $property.Value
-
-                    # Format array values nicely
-                    if ($value -is [array]) {
-                        $value = $value -join ', '
-                    }
-
-                    # Handle null/empty values
-                    if ([string]::IsNullOrWhiteSpace($value)) {
-                        $value = '<empty>'
-                    }
-
-                    # Never expose password or credential values in the Summary ListView.
-                    if ([string]$name -match '(?i)(password|passwd|secret|credential)') {
-                        $value = '********'
-                    }
-
-                    # Special handling for Applications - show names instead of GUIDs
-                    if ($name -match '^(Applications|MandatoryApplications)\d{3}$' -and $SyncHash.Applications) {
-                        # Look up the application name from GUID
-                        $appGuid = $value
-                        $app = $SyncHash.Applications | Where-Object { $_.guid -eq $appGuid } | Select-Object -First 1
-                        if ($app) {
-                            $value = "$($app.Name) [$appGuid]"
-                        }
-                    }
-
-                    # Add to summary data
-                    $tsenvSummaryData += [PSCustomObject]@{
-                        Name = $name
-                        Value = $value
-                    }
-                }
-
-                # Set the ItemsSource to populate the ListView
+                $tsenvSummaryData = @(Get-PSDWizardSummaryRow -SyncHash $SyncHash)
                 $tsenvListView.ItemsSource = $tsenvSummaryData
-
-                Write-PSDWizardLog -Message "Populated $($tsenvSummaryData.Count) TSEnv properties into Summary ListView" -Component $FunctionName
+                Write-PSDWizardLog -Message "Populated $($tsenvSummaryData.Count) selected settings into the Summary ListView" -Component $FunctionName
             }
             else {
                 Write-PSDWizardLog -Message "No TSEnvSettings available to populate Summary ListView" -LogLevel 1 -Component $FunctionName

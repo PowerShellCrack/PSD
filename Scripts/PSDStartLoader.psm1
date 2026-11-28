@@ -1904,6 +1904,567 @@ Function Show-PSDStartLoaderConfirmWindow
 }#end confirm runspace
 #endregion
 
+#region FUNCTION: Debug console
+Function Show-PSDStartLoaderDebugConsole
+{
+    <#
+        .SYNOPSIS
+        Opens the PSD debug console: TSEnv: variables, TSEnvList: lists, the PSD log files, a PowerShell console and a log export.
+
+        .DESCRIPTION
+        The same console as the one in PSDWizardNew, without the wizard tabs, for the prestart menu where no wizard runs (for instance zero touch
+        deployments). It runs in its own runspace and blocks until it is closed, like the other prestart windows. The variables are read from the
+        TSEnv: drive of the task sequence environment module, which keeps the pre-task sequence variables in memory inside the PSDStart process.
+    #>
+    [string]${CmdletName} = $MyInvocation.MyCommand
+    Write-PSDLog -Message ("{0}: Debug console started" -f ${CmdletName})
+
+    #build runspace
+    $syncHash = [hashtable]::Synchronized(@{})
+    $PSDRunSpace =[runspacefactory]::CreateRunspace()
+    $syncHash.Runspace = $PSDRunSpace
+    $logPath = Get-Variable -Name PSDLogPath -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if([string]::IsNullOrWhiteSpace($logPath)){$logPath = "X:\MININT\SMSOSD\OSDLOGS\PSDStart.log"}
+    $syncHash.LogPath = $logPath
+    $PSDRunSpace.ApartmentState = "STA"
+    $PSDRunSpace.ThreadOptions = "ReuseThread"
+    $PSDRunSpace.Open() | Out-Null
+    $PSDRunSpace.SessionStateProxy.SetVariable("syncHash",$syncHash)
+    $PowerShellCommand = [PowerShell]::Create().AddScript({
+        try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+        # The same modules the Launch PowerShell button loads: they provide the TSEnv: and TSEnvList: drives
+        $Global:PSDLogPath = $syncHash.LogPath
+        $syncHash.ModuleNotes = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($moduleName in 'Microsoft.BDD.TaskSequenceModule', 'PSDUtility', 'PSDDeploymentShare', 'PSDGather') {
+            try {
+                Import-Module $moduleName -Global -ErrorAction Stop -Verbose:$false
+                $syncHash.ModuleNotes.Add("Loaded module $moduleName")
+            }
+            catch { $syncHash.ModuleNotes.Add("Could not load module ${moduleName}: $($_.Exception.Message)") }
+        }
+
+        [string]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="PSD Debug Console" Width="860" Height="540" ShowInTaskbar="True" Topmost="True"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="12">
+    <DockPanel>
+        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="6">
+            <Button x:Name="btnRefresh" Content="Refresh" Width="80" Margin="0,0,6,0"/>
+            <Button x:Name="btnClearChanges" Content="Clear changes" Width="100" Margin="0,0,6,0"/>
+            <Button x:Name="btnExport" Content="Export logs..." Width="100" Margin="0,0,6,0"/>
+            <Button x:Name="btnClose" Content="Close" Width="80" Margin="0,0,10,0"/>
+            <CheckBox x:Name="chkAutoRefresh" Content="Auto refresh" IsChecked="True" VerticalAlignment="Center" Margin="0,0,10,0" ToolTip="Refreshes the open tab every 3 seconds, so the log follows the deployment"/>
+            <TextBlock x:Name="txtStatus" VerticalAlignment="Center" Foreground="Gray"/>
+        </StackPanel>
+        <TabControl x:Name="tabs" Margin="6,0,6,6">
+            <TabItem Header="TSEnv:" x:Name="tabVariables">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,6">
+                        <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <CheckBox x:Name="chkOnlyChanged" Content="Only changed" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        <TextBox x:Name="txtVariableFilter"/>
+                    </DockPanel>
+                    <DataGrid x:Name="gridVariables" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="240"/>
+                            <DataGridTextColumn Header="Value" Binding="{Binding Value}" Width="*"/>
+                            <DataGridTextColumn Header="State" Binding="{Binding State}" Width="70"/>
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </DockPanel>
+            </TabItem>
+            <TabItem Header="Lists" x:Name="tabLists">
+                <DataGrid x:Name="gridLists" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal" Margin="0,6,0,0">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="List" Binding="{Binding List}" Width="200"/>
+                        <DataGridTextColumn Header="Count" Binding="{Binding Count}" Width="60"/>
+                        <DataGridTextColumn Header="Values" Binding="{Binding Values}" Width="*"/>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </TabItem>
+            <TabItem Header="Log" x:Name="tabLog">
+                <DockPanel>
+                    <DockPanel DockPanel.Dock="Top" Margin="0,6">
+                        <ComboBox x:Name="cmbLogSource" DockPanel.Dock="Right" Width="230" Margin="8,0,0,0"/>
+                        <TextBlock Text="Filter" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <TextBox x:Name="txtLogFilter"/>
+                    </DockPanel>
+                    <TextBox x:Name="txtLog" IsReadOnly="True" FontFamily="Consolas, Lucida Console, Courier New" FontSize="11" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+                </DockPanel>
+            </TabItem>
+            <TabItem Header="Console" x:Name="tabConsole">
+                <Grid Margin="0,6,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBox x:Name="txtOutput" IsReadOnly="True" FontFamily="Consolas, Lucida Console, Courier New" Background="#1E1E1E" Foreground="#DCDCDC" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+                    <DockPanel Grid.Row="1" Margin="0,6,0,0">
+                        <Button x:Name="btnClearOutput" Content="Clear" Width="60" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                        <Button x:Name="btnRun" Content="Run" Width="60" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+                        <TextBlock Text="PS&gt;" VerticalAlignment="Center" FontFamily="Consolas, Lucida Console, Courier New" Margin="0,0,6,0"/>
+                        <TextBox x:Name="txtInput" FontFamily="Consolas, Lucida Console, Courier New"/>
+                    </DockPanel>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</Window>
+'@
+
+        #region inner functions
+        # Formats a task sequence value for the console and masks passwords
+        Function ConvertTo-DebugText {
+            Param([string]$Name, $Value)
+            if ($Name -match 'password|pwd|secret') {
+                if ([string]::IsNullOrEmpty([string]$Value)) { return '' }
+                return '********'
+            }
+            if ($Value -is [array]) { return (@($Value | ForEach-Object { [string]$_ }) -join '; ') }
+            return [string]$Value
+        }
+
+        # Reads every item of a drive (TSEnv: or TSEnvList:); Available is false when the drive does not exist
+        Function Get-DebugDriveItem {
+            Param([string]$Drive)
+            $items = @{}
+            $available = $false
+            if (Get-PSDrive -Name $Drive -ErrorAction SilentlyContinue) {
+                try {
+                    foreach ($item in @(Get-ChildItem -Path "${Drive}:" -ErrorAction Stop)) { if ($item.Name) { $items[[string]$item.Name] = $item.Value } }
+                    $available = $true
+                }
+                catch { $available = $false }
+            }
+            return @{ Available = $available; Items = $items }
+        }
+
+        Function Get-DebugVariableRow {
+            $live = Get-DebugDriveItem -Drive 'TSEnv'
+            $firstRefresh = $null -eq $syncHash.Baseline
+            $baseline = @{}
+            $names = @(@($live.Items.Keys) + $(if ($syncHash.Baseline) { @($syncHash.Baseline.Keys) }) | ForEach-Object { [string]$_ } | Sort-Object -Unique)
+            $rows = foreach ($name in $names) {
+                $current = if ($live.Available -and $live.Items.ContainsKey($name)) { ConvertTo-DebugText -Name '' -Value $live.Items[$name] } else { '' }
+                $baseline[$name] = $current
+                # Remember what changed since the previous refresh until the changes are cleared
+                if (-not $firstRefresh) {
+                    if ($syncHash.Baseline.ContainsKey($name)) {
+                        if ($syncHash.Baseline[$name] -ne $current) { $syncHash.Changes[$name] = if ([string]::IsNullOrEmpty($current)) { 'removed' } else { 'changed' } }
+                    }
+                    elseif (-not [string]::IsNullOrEmpty($current)) { $syncHash.Changes[$name] = 'new' }
+                }
+                [pscustomobject]@{
+                    Name  = $name
+                    Value = if ($live.Available) { ConvertTo-DebugText -Name $name -Value $current } else { '(TSEnv: not available)' }
+                    State = if ($syncHash.Changes.ContainsKey($name)) { $syncHash.Changes[$name] } else { '' }
+                }
+            }
+            $syncHash.Baseline = $baseline
+            if (-not $live.Available) { return @([pscustomobject]@{ Name = '(TSEnv: drive)'; Value = 'not available: the task sequence environment is not started in this process'; State = '' }) }
+            return @($rows)
+        }
+
+        Function Get-DebugListRow {
+            $live = Get-DebugDriveItem -Drive 'TSEnvList'
+            if (-not $live.Available) { return @([pscustomobject]@{ List = '(TSEnvList: drive)'; Count = ''; Values = 'not available' }) }
+            return @($live.Items.Keys | Sort-Object | ForEach-Object {
+                $values = @($live.Items[$_] | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+                [pscustomobject]@{ List = $_; Count = $values.Count; Values = (@($values | ForEach-Object { [string]$_ }) -join '; ') }
+            })
+        }
+
+        # The .log files of the PSD log folder, by file name
+        Function Get-DebugLogFile {
+            $files = @{}
+            $folder = Split-Path -Parent $syncHash.LogPath
+            if ($folder -and (Test-Path -LiteralPath $folder)) {
+                foreach ($file in @(Get-ChildItem -LiteralPath $folder -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object Name)) { $files[$file.Name] = $file.FullName }
+            }
+            if (-not $files.ContainsKey((Split-Path -Leaf $syncHash.LogPath)) -and (Test-Path -LiteralPath $syncHash.LogPath)) { $files[(Split-Path -Leaf $syncHash.LogPath)] = $syncHash.LogPath }
+            return $files
+        }
+
+        # The whole file (it is shared with the process that writes it); CMTrace entries are shown as time, level and message
+        Function Get-DebugLogLine {
+            Param([string]$Source, [string]$Filter)
+            $logFile = if ($Source) { (Get-DebugLogFile)[$Source] } else { $null }
+            if (-not $logFile) { return @('No log file selected.') }
+            try {
+                $stream = [System.IO.File]::Open($logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                try { $text = (New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::Default)).ReadToEnd() }
+                finally { $stream.Dispose() }
+                $entries = [regex]::Matches($text, '<!\[LOG\[(?<m>.*?)\]LOG\]!><time="(?<t>[^"]{8})[^"]*"[^>]*?type="(?<ty>\d)"[^>]*>', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+                if ($entries.Count -gt 0) {
+                    $lines = @($entries | ForEach-Object {
+                        $level = switch ($_.Groups['ty'].Value) { '2' { 'WARN' } '3' { 'ERROR' } default { 'INFO' } }
+                        '{0} {1,-5} {2}' -f $_.Groups['t'].Value, $level, $_.Groups['m'].Value
+                    })
+                }
+                else { $lines = @($text -split "\r?\n") }
+            }
+            catch { $lines = @("The log file could not be read ($logFile): $($_.Exception.Message)") }
+            if (-not [string]::IsNullOrWhiteSpace($Filter)) { $lines = @($lines | Where-Object { $_ -like "*$Filter*" }) }
+            return $lines
+        }
+
+        Function Update-DebugConsole {
+            try {
+                switch ([string]$syncHash.Tabs.SelectedItem.Name) {
+                    'tabVariables' {
+                        $rows = @(Get-DebugVariableRow)
+                        $filter = $syncHash.VariableFilter.Text
+                        $shown = @($rows | Where-Object {
+                            ([string]::IsNullOrWhiteSpace($filter) -or $_.Name -like "*$filter*" -or $_.Value -like "*$filter*") -and (-not $syncHash.OnlyChanged.IsChecked -or $_.State)
+                        })
+                        # Only rebind the grid when something changed, so a selection is not lost on an automatic refresh
+                        $signature = ($shown | ForEach-Object { '{0}={1}|{2}' -f $_.Name, $_.Value, $_.State }) -join "`n"
+                        if ($signature -ne $syncHash.SignatureVariables) { $syncHash.VariableGrid.ItemsSource = $shown; $syncHash.SignatureVariables = $signature }
+                        $syncHash.Status.Text = "$($shown.Count) of $($rows.Count) variables, $(@($rows | Where-Object State).Count) changed"
+                    }
+                    'tabLists' {
+                        $rows = @(Get-DebugListRow)
+                        $signature = ($rows | ForEach-Object { '{0}={1}|{2}' -f $_.List, $_.Count, $_.Values }) -join "`n"
+                        if ($signature -ne $syncHash.SignatureLists) { $syncHash.ListGrid.ItemsSource = $rows; $syncHash.SignatureLists = $signature }
+                        $syncHash.Status.Text = "$($rows.Count) lists"
+                    }
+                    'tabLog' {
+                        $lines = @(Get-DebugLogLine -Source ([string]$syncHash.LogSource.SelectedItem) -Filter $syncHash.LogFilter.Text)
+                        $text = $lines -join "`r`n"
+                        # Only touch the text when the log changed, and follow the end only when the reader is at the end
+                        if ($text -ne $syncHash.LogText.Text) {
+                            $box = $syncHash.LogText
+                            $atEnd = ($box.ExtentHeight -le 0) -or (($box.VerticalOffset + $box.ViewportHeight) -ge ($box.ExtentHeight - 2))
+                            $offset = $box.VerticalOffset
+                            $box.Text = $text
+                            if ($atEnd) { $box.ScrollToEnd() } else { $box.ScrollToVerticalOffset($offset) }
+                        }
+                        $syncHash.Status.Text = "$($lines.Count) log lines in $($syncHash.LogSource.SelectedItem)"
+                    }
+                    default { $syncHash.Status.Text = 'Commands run in this window''s own session, with the task sequence modules loaded.' }
+                }
+            }
+            catch { $syncHash.Status.Text = "Refresh failed: $($_.Exception.Message)" }
+        }
+
+        Function Invoke-DebugCommand {
+            Param([string]$Command)
+            if ([string]::IsNullOrWhiteSpace($Command)) { return }
+            $syncHash.History.Add($Command) | Out-Null
+            $syncHash.HistoryIndex = $syncHash.History.Count
+            $started = Get-Date
+            try { $text = & ([scriptblock]::Create($Command)) *>&1 | Out-String -Width 200 }
+            catch { $text = ($_ | Out-String) }
+            $syncHash.Output.AppendText("PS> $Command`r`n$text`r`n")
+            if ($syncHash.Output.Text.Length -gt 60000) { $syncHash.Output.Text = $syncHash.Output.Text.Substring($syncHash.Output.Text.Length - 40000) }
+            $syncHash.Output.ScrollToEnd()
+            $syncHash.Status.Text = ('Ran in {0:N0} ms' -f ((Get-Date) - $started).TotalMilliseconds)
+        }
+
+        # Variables, lists and what the environment looks like, as a text file
+        Function Save-DebugSnapshot {
+            Param([string]$Folder)
+            $path = Join-Path $Folder ('PSDDebug_{0:yyyyMMdd_HHmmss}.txt' -f (Get-Date))
+            $sections = @()
+            $sections += '===== Debug console modules ====='
+            $sections += ($syncHash.ModuleNotes -join "`r`n")
+            $sections += ''
+            $sections += '===== TSEnvList: lists ====='
+            $sections += (Get-DebugListRow | Format-Table List, Count, Values -AutoSize -Wrap | Out-String -Width 250)
+            $sections += '===== TSEnv: variables ====='
+            $sections += (Get-DebugVariableRow | Format-Table Name, Value -AutoSize -Wrap | Out-String -Width 250)
+            Set-Content -LiteralPath $path -Value ($sections -join "`r`n") -Encoding UTF8
+            return $path
+        }
+
+        # The folders that hold the logs of a deployment: the PSD log folder, the task sequence log folder and the usual places on every fixed drive
+        Function Get-DebugLogExportSource {
+            $sources = New-Object System.Collections.Generic.List[object]
+            $seen = @{}
+            $add = {
+                param($path, $recurse)
+                if ([string]::IsNullOrWhiteSpace($path)) { return }
+                $key = $path.TrimEnd('\').ToLowerInvariant()
+                if ($seen.ContainsKey($key) -or -not (Test-Path -LiteralPath $path -PathType Container)) { return }
+                $seen[$key] = $true
+                $sources.Add([pscustomobject]@{ Path = $path.TrimEnd('\'); Recurse = $recurse })
+            }
+            & $add (Split-Path -Parent $syncHash.LogPath) $true
+            foreach ($name in '_SMSTSLogPath', 'LogPath') {
+                try { & $add ([string](Get-Item -Path "TSEnv:\$name" -ErrorAction Stop).Value) $true } catch { }
+            }
+            $relative = @(
+                @('MININT\SMSOSD\OSDLOGS', $true), @('_SMSTaskSequence\Logs', $true), @('Windows\Temp\SMSTSLog', $true), @('Windows\Temp\DeploymentLogs', $true),
+                @('Windows\Logs\DISM', $true), @('Windows\Panther', $true), @('Windows\Temp', $false)
+            )
+            foreach ($drive in @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })) {
+                foreach ($item in $relative) { & $add (Join-Path $drive.RootDirectory.FullName $item[0]) $item[1] }
+            }
+            return $sources.ToArray()
+        }
+
+        # Copies all the logs and a snapshot to a share (connected with the credentials for the copy only) or a folder.
+        # The files are staged locally first (the logs are still being written, so they are read with sharing allowed), copied with Copy-Item and counted.
+        Function Export-DebugLog {
+            Param([string]$Destination, [System.Management.Automation.PSCredential]$Credential)
+            $Destination = $Destination.Trim().TrimEnd('\')
+            $driveName = 'PSDLogExport'
+            $mapped = $false
+            $stage = Join-Path $env:TEMP ('PSDLogExport_{0:yyyyMMdd_HHmmss}' -f (Get-Date))
+            try {
+                $null = New-Item -Path $stage -ItemType Directory -Force -ErrorAction Stop
+                $manifest = New-Object System.Collections.Generic.List[string]
+                $copied = 0
+                $failed = 0
+                foreach ($source in @(Get-DebugLogExportSource)) {
+                    $label = ($source.Path -replace '[:\\]+', '_').Trim('_')
+                    $files = @(Get-ChildItem -LiteralPath $source.Path -File -Force -Recurse:$source.Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.txt' })
+                    foreach ($file in $files) {
+                        $relativePath = $file.FullName.Substring($source.Path.Length).TrimStart('\')
+                        $target = Join-Path (Join-Path $stage $label) $relativePath
+                        try {
+                            $null = New-Item -Path (Split-Path -Parent $target) -ItemType Directory -Force -ErrorAction Stop
+                            $in = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                            try {
+                                $out = [System.IO.File]::Create($target)
+                                try { $in.CopyTo($out) } finally { $out.Dispose() }
+                            }
+                            finally { $in.Dispose() }
+                            $copied++
+                            $manifest.Add("OK      $($file.FullName)  ->  $label\$relativePath")
+                        }
+                        catch {
+                            $failed++
+                            $manifest.Add("FAILED  $($file.FullName)  :  $($_.Exception.Message)")
+                        }
+                    }
+                }
+                $null = Save-DebugSnapshot -Folder $stage
+                $copied++
+                $manifest.Insert(0, ("Exported {0:yyyy-MM-dd HH:mm:ss} from {1}: {2} files, {3} could not be read" -f (Get-Date), $env:COMPUTERNAME, $copied, $failed))
+                Set-Content -LiteralPath (Join-Path $stage 'ExportManifest.txt') -Value $manifest -Encoding UTF8
+                $stagedCount = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force).Count
+
+                # The connection belongs to the logon session, so the share is used by its plain UNC path afterwards:
+                # the drive path (PSDLogExport:\...) is translated wrongly by some WinPE builds (it repeats the share root)
+                if ($Destination -match '^\\\\(?<server>[^\\]+)\\(?<share>[^\\]+)(?:\\(?<sub>.*))?$') {
+                    if ($Credential) {
+                        $shareRoot = '\\{0}\{1}' -f $Matches['server'], $Matches['share']
+                        if (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue) { Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue }
+                        try {
+                            $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root $shareRoot -Credential $Credential -ErrorAction Stop
+                            $mapped = $true
+                        }
+                        catch {
+                            # Windows allows one set of credentials per server: when this machine is already connected, that connection is used
+                            if (-not (Test-Path -LiteralPath $shareRoot)) { throw "Could not connect to $shareRoot as $($Credential.UserName): $($_.Exception.Message)" }
+                        }
+                    }
+                }
+                elseif ($Destination -match '^\\\\') { throw "'$Destination' is not a valid share path. Use \\server\share or \\server\share\folder." }
+
+                $targetFolder = Join-Path $Destination ('{0}_{1:yyyyMMdd_HHmmss}' -f $env:COMPUTERNAME, (Get-Date))
+                $null = New-Item -Path $targetFolder -ItemType Directory -Force -ErrorAction Stop
+                Copy-Item -Path (Join-Path $stage '*') -Destination $targetFolder -Recurse -Force -ErrorAction Stop
+                $arrived = @(Get-ChildItem -LiteralPath $targetFolder -Recurse -File -Force -ErrorAction Stop).Count
+                if ($arrived -lt $stagedCount) { throw "Only $arrived of $stagedCount files arrived at '$Destination'. Check the permissions of the share." }
+                return [pscustomobject]@{ Folder = $targetFolder; Files = $arrived; Failed = $failed }
+            }
+            finally {
+                if ($mapped) { Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue }
+                if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+
+        Function Show-DebugExportDialog {
+            [string]$exportXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Export logs" Width="520" SizeToContent="Height" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
+        WindowStartupLocation="CenterOwner" FontFamily="Segoe UI" FontSize="12">
+    <StackPanel Margin="14">
+        <TextBlock TextWrapping="Wrap" Margin="0,0,0,10" Text="Copies all the deployment logs (PSD, wizard, task sequence, DISM, Panther and the Windows temp logs) and a debug snapshot into a new folder (computer name and time) at this location, each source in its own sub folder with an ExportManifest.txt. The logs are on the WinPE drive and are lost when the machine restarts."/>
+        <TextBlock Text="Network path or folder"/>
+        <TextBox x:Name="txtPath" Margin="0,2,0,8" ToolTip="\\server\share, \\server\share\folder, or a local folder"/>
+        <TextBlock Text="User name (DOMAIN\user, optional)"/>
+        <TextBox x:Name="txtUser" Margin="0,2,0,8"/>
+        <TextBlock Text="Password"/>
+        <PasswordBox x:Name="txtPassword" Margin="0,2,0,8"/>
+        <TextBlock x:Name="txtResult" TextWrapping="Wrap" MinHeight="32" Margin="0,0,0,8"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="btnExport" Content="Export" Width="90" Margin="0,0,8,0" IsDefault="True"/>
+            <Button x:Name="btnCancel" Content="Close" Width="90" IsCancel="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>
+'@
+            $dialog = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$exportXaml)))
+            $dialog.Owner = $syncHash.Window
+            $syncHash.ExportDialog = $dialog
+            $dialog.FindName('txtPath').Text = $syncHash.ExportPath
+            $dialog.FindName('txtUser').Text = $syncHash.ExportUser
+            $dialog.FindName('txtPath').Focus() | Out-Null
+
+            $dialog.FindName('btnExport').Add_Click({
+                $dlg = $syncHash.ExportDialog
+                $pathBox = $dlg.FindName('txtPath'); $userBox = $dlg.FindName('txtUser'); $passwordBox = $dlg.FindName('txtPassword'); $resultText = $dlg.FindName('txtResult')
+                $resultText.Foreground = [System.Windows.Media.Brushes]::Black
+                if ([string]::IsNullOrWhiteSpace($pathBox.Text)) {
+                    $resultText.Foreground = [System.Windows.Media.Brushes]::Firebrick
+                    $resultText.Text = 'Enter a network path or folder.'
+                    return
+                }
+                $resultText.Text = 'Exporting...'
+                $dlg.Cursor = [System.Windows.Input.Cursors]::Wait
+                # Let the message show before a slow connection blocks the window
+                $dlg.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+                try {
+                    $credential = $null
+                    if (-not [string]::IsNullOrWhiteSpace($userBox.Text)) {
+                        $credential = New-Object System.Management.Automation.PSCredential ($userBox.Text.Trim(), $passwordBox.SecurePassword)
+                    }
+                    $exported = Export-DebugLog -Destination $pathBox.Text -Credential $credential
+                    $summary = "Exported $($exported.Files) files to $($exported.Folder)"
+                    if ($exported.Failed -gt 0) { $summary += ". $($exported.Failed) could not be read, see ExportManifest.txt" }
+                    $syncHash.ExportPath = $pathBox.Text
+                    $syncHash.ExportUser = $userBox.Text
+                    $syncHash.Status.Text = $summary
+                    $resultText.Text = $summary
+                    $passwordBox.Clear()
+                }
+                catch {
+                    $resultText.Foreground = [System.Windows.Media.Brushes]::Firebrick
+                    $resultText.Text = "Export failed: $($_.Exception.Message)"
+                }
+                finally { $dlg.Cursor = $null }
+            })
+
+            [void]$dialog.ShowDialog()
+            $syncHash.ExportDialog = $null
+        }
+        #endregion
+
+        $syncHash.Window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$xaml)))
+        $syncHash.Tabs = $syncHash.Window.FindName('tabs')
+        $syncHash.Status = $syncHash.Window.FindName('txtStatus')
+        $syncHash.VariableGrid = $syncHash.Window.FindName('gridVariables')
+        $syncHash.VariableFilter = $syncHash.Window.FindName('txtVariableFilter')
+        $syncHash.OnlyChanged = $syncHash.Window.FindName('chkOnlyChanged')
+        $syncHash.ListGrid = $syncHash.Window.FindName('gridLists')
+        $syncHash.LogText = $syncHash.Window.FindName('txtLog')
+        $syncHash.LogFilter = $syncHash.Window.FindName('txtLogFilter')
+        $syncHash.LogSource = $syncHash.Window.FindName('cmbLogSource')
+        $syncHash.Output = $syncHash.Window.FindName('txtOutput')
+        $syncHash.Input = $syncHash.Window.FindName('txtInput')
+        $syncHash.Baseline = $null
+        $syncHash.Changes = @{}
+        $syncHash.History = New-Object 'System.Collections.Generic.List[string]'
+        $syncHash.HistoryIndex = 0
+        $syncHash.ExportPath = ''
+        $syncHash.ExportUser = ''
+
+        # The log files by file name, the PSD log selected first
+        foreach ($name in @((Get-DebugLogFile).Keys | Sort-Object)) { [void]$syncHash.LogSource.Items.Add($name) }
+        $syncHash.LogSource.SelectedItem = @($syncHash.LogSource.Items | Where-Object { $_ -ieq (Split-Path -Leaf $syncHash.LogPath) } | Select-Object -First 1)[0]
+        if (-not $syncHash.LogSource.SelectedItem -and $syncHash.LogSource.Items.Count -gt 0) { $syncHash.LogSource.SelectedIndex = 0 }
+
+        $syncHash.Window.FindName('btnRefresh').Add_Click({ Update-DebugConsole })
+        $syncHash.Window.FindName('btnClearChanges').Add_Click({ $syncHash.Changes = @{}; Update-DebugConsole })
+        $syncHash.Window.FindName('btnExport').Add_Click({ Show-DebugExportDialog })
+        $syncHash.Window.FindName('btnClose').Add_Click({ $syncHash.Window.Close() })
+        $syncHash.Tabs.Add_SelectionChanged({
+            param($sender, $e)
+            # Selection events of controls inside a tab bubble up, only react to the tab itself
+            if ($e.OriginalSource -is [System.Windows.Controls.TabControl]) { Update-DebugConsole }
+        })
+        $syncHash.VariableFilter.Add_TextChanged({ Update-DebugConsole })
+        $syncHash.OnlyChanged.Add_Click({ Update-DebugConsole })
+        $syncHash.LogFilter.Add_TextChanged({ Update-DebugConsole })
+        $syncHash.LogSource.Add_SelectionChanged({ Update-DebugConsole })
+
+        # Color the rows that changed
+        $syncHash.VariableGrid.Add_LoadingRow({
+            param($sender, $e)
+            $e.Row.Background = switch ([string]$e.Row.Item.State) {
+                'changed' { [System.Windows.Media.Brushes]::LightGoldenrodYellow }
+                'new'     { [System.Windows.Media.Brushes]::Honeydew }
+                'removed' { [System.Windows.Media.Brushes]::Lavender }
+                default   { [System.Windows.Media.Brushes]::White }
+            }
+        })
+
+        # Console input: Enter runs the command, Up and Down walk through the history
+        $syncHash.Input.Add_PreviewKeyDown({
+            param($sender, $e)
+            switch ($e.Key) {
+                'Return' { $e.Handled = $true; $command = $sender.Text; $sender.Clear(); Invoke-DebugCommand -Command $command }
+                'Up' {
+                    $e.Handled = $true
+                    if ($syncHash.HistoryIndex -gt 0) { $syncHash.HistoryIndex--; $sender.Text = $syncHash.History[$syncHash.HistoryIndex]; $sender.CaretIndex = $sender.Text.Length }
+                }
+                'Down' {
+                    $e.Handled = $true
+                    if ($syncHash.HistoryIndex -lt $syncHash.History.Count - 1) { $syncHash.HistoryIndex++; $sender.Text = $syncHash.History[$syncHash.HistoryIndex]; $sender.CaretIndex = $sender.Text.Length }
+                    else { $syncHash.HistoryIndex = $syncHash.History.Count; $sender.Clear() }
+                }
+            }
+        })
+        $syncHash.Window.FindName('btnRun').Add_Click({
+            $command = $syncHash.Input.Text
+            $syncHash.Input.Clear()
+            Invoke-DebugCommand -Command $command
+            $syncHash.Input.Focus() | Out-Null
+        })
+        $syncHash.Window.FindName('btnClearOutput').Add_Click({ $syncHash.Output.Clear() })
+
+        $syncHash.Output.Text = (($syncHash.ModuleNotes -join "`r`n") + "`r`n`r`nCommands run in this window's own session. Examples:`r`n" +
+            "  Get-ChildItem tsenv: | Sort-Object Name`r`n  (Get-Item tsenvlist:DomainOUs).Value`r`n  Get-Content '$($syncHash.LogPath)' -Tail 50`r`n`r`n")
+
+        $syncHash.Window.Add_ContentRendered({ Update-DebugConsole })
+        $syncHash.Window.Add_Loaded({ $syncHash.isLoaded = $True })
+        $syncHash.Window.Add_Closed({ $syncHash.AutoRefreshTimer.Stop(); $syncHash.isClosed = $True })
+
+        # Keeps the open tab current while the deployment runs, for instance to follow the log
+        $syncHash.AutoRefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $syncHash.AutoRefreshTimer.Interval = [TimeSpan]::FromSeconds(3)
+        $syncHash.AutoRefreshTimer.Add_Tick({
+            # Not while a dialog (the export) is open or while a command is being typed in the console tab
+            if ($syncHash.Window.IsActive -or $syncHash.Window.IsVisible) {
+                if ($syncHash.Window.FindName('chkAutoRefresh').IsChecked -and -not $syncHash.ExportDialog -and ([string]$syncHash.Tabs.SelectedItem.Name) -ne 'tabConsole') { Update-DebugConsole }
+            }
+        })
+        $syncHash.AutoRefreshTimer.Start()
+
+        $syncHash.Window.ShowDialog() | Out-Null
+        $syncHash.Error = $Error
+        }
+        catch {
+            $syncHash.Failed = $true
+            $syncHash.Error = $_
+        }
+        finally {
+            $syncHash.isClosed = $true
+        }
+    }) # end scriptblock
+
+    #collect data from runspace
+    $Data = $syncHash
+
+    #invoke scriptblock in runspace: the console stays open on its own and this returns at once, so the deployment can continue while it is open
+    $PowerShellCommand.Runspace = $PSDRunSpace
+    # The caller releases both once the console has closed (a Register-ObjectEvent cleanup here would run on the caller's UI thread and can block it)
+    $syncHash.PowerShell = $PowerShellCommand
+    $null = $PowerShellCommand.BeginInvoke()
+
+    Write-PSDLog -Message ("{0}: Debug console opened, the deployment can continue while it is open" -f ${CmdletName})
+    return $Data
+
+}#end debug console runspace
+#endregion
+
 #region FUNCTION: Loader for debug menu
 Function New-PSDStartLoaderPrestartMenu
 {
@@ -1935,10 +2496,8 @@ Function New-PSDStartLoaderPrestartMenu
     $syncHash.AutoContinued = $false
     $syncHash.AutoCancelled = $false
     $syncHash.InPE = Test-PSDStartLoaderInWinPE
-    $syncHash.CmtracePath = Get-PSDStartLoaderCmtrace
     $syncHash.DartTools = Test-PSDStartLoaderHasDartPE
     $syncHash.Test = Test-PSDStartLoaderVSCode
-    $syncHash.LogPath = "X:\MININT\SMSOSD\OSDLOGS\PSDStart.log"
     $syncHash.Position = $Position
     $syncHash.TopMost = $OnTop
     $syncHash.NicWindow = {Show-PSDStartLoaderNetCfgWindow}
@@ -1946,6 +2505,10 @@ Function New-PSDStartLoaderPrestartMenu
     $syncHash.OSShutdownConfirm = {Show-PSDStartLoaderConfirmWindow -Message "Are you sure you want to shutdown this device?" -Action {Stop-Computer -Force}}
     $syncHash.DiskWindow = {Show-PSDStartLoaderDiskViewerWindow}
     $syncHash.CleanWindow = {Show-PSDStartLoaderDiskCleanWindow}
+    $syncHash.DebugConsoleWindow = {Show-PSDStartLoaderDebugConsole}
+    # The debug console is only offered with PSDDebug=YES (Bootstrap.ini or CustomSettings.ini)
+    $syncHash.DebugMode = $false
+    Try{ $syncHash.DebugMode = (([string]$tsenv:PSDDebug).Trim() -eq 'YES') -or ($Global:PSDDebug -eq $true) }Catch{ $syncHash.DebugMode = ($Global:PSDDebug -eq $true) }
     $PSDRunSpace.ApartmentState = "STA"
     $PSDRunSpace.ThreadOptions = "ReuseThread"
     $PSDRunSpace.Open() | Out-Null
@@ -2063,12 +2626,23 @@ Function New-PSDStartLoaderPrestartMenu
                 <TextBlock Text="::::" Foreground="#666666" FontSize="16" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
             </Border>
 
-            <Button x:Name="btnWipeDisk" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" >
+            <Button x:Name="btnOpenDebugConsole" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" Visibility="Collapsed" >
                 <StackPanel Width="91" Height="44">
-                    <Label x:Name="lblWipeDisk" Content="Wipe Disks" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
-                    <Rectangle Width="24" Height="20" Fill="Black" HorizontalAlignment="Center">
+                    <Label x:Name="lblOpenDebugConsole" Content="Debug Console" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
+                    <Rectangle Width="26" Height="18" Fill="BlueViolet" HorizontalAlignment="Center">
                         <Rectangle.OpacityMask>
-                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_wipe}"/>
+                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_searchlog}"/>
+                        </Rectangle.OpacityMask>
+                    </Rectangle>
+                </StackPanel>
+            </Button>
+
+            <Button x:Name="btnOpenPSWindow" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" >
+                <StackPanel Width="91" Height="44">
+                    <Label x:Name="lblOpenPSWindow" Content="Launch PowerShell" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
+                    <Rectangle Width="20" Height="20" Fill="Blue" HorizontalAlignment="Center">
+                        <Rectangle.OpacityMask>
+                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_ps}"/>
                         </Rectangle.OpacityMask>
                     </Rectangle>
                 </StackPanel>
@@ -2085,23 +2659,12 @@ Function New-PSDStartLoaderPrestartMenu
                 </StackPanel>
             </Button>
 
-            <Button x:Name="btnOpenPSDLog" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" >
+            <Button x:Name="btnWipeDisk" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" >
                 <StackPanel Width="91" Height="44">
-                    <Label x:Name="lblOpenPSDLog" Content="Open PSD log" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
-                    <Rectangle Width="26" Height="18" Fill="BlueViolet" HorizontalAlignment="Center">
+                    <Label x:Name="lblWipeDisk" Content="Wipe Disks" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
+                    <Rectangle Width="24" Height="20" Fill="Black" HorizontalAlignment="Center">
                         <Rectangle.OpacityMask>
-                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_searchlog}"/>
-                        </Rectangle.OpacityMask>
-                    </Rectangle>
-                </StackPanel>
-            </Button>
-
-            <Button x:Name="btnOpenPSWindow" Style="{DynamicResource ButtonLightGrayRounded}" Width="100" HorizontalAlignment="Right" Margin="5" >
-                <StackPanel Width="91" Height="44">
-                    <Label x:Name="lblOpenPSWindow" Content="Launch PowerShell" BorderThickness="0" HorizontalAlignment="Center" FontSize="10" VerticalContentAlignment="Center" />
-                    <Rectangle Width="20" Height="20" Fill="Blue" HorizontalAlignment="Center">
-                        <Rectangle.OpacityMask>
-                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_ps}"/>
+                            <VisualBrush Stretch="Fill" Visual="{DynamicResource icons_wipe}"/>
                         </Rectangle.OpacityMask>
                     </Rectangle>
                 </StackPanel>
@@ -2177,6 +2740,27 @@ Function New-PSDStartLoaderPrestartMenu
             if (!($syncHash.isClosing)) { $syncHash.Window.Close() | Out-Null }
         }
 
+        # The drag handle lies across the menu: a short wide bar above the buttons in a vertical menu, a tall narrow bar beside them in a horizontal menu
+        Function Set-DragHandleShape{
+            Param(
+                $Runspace,
+                [bool]$Horizontal
+            )
+
+            $handle = $Runspace.dragHandle
+            $dots = $handle.Child
+            If($Horizontal){
+                $handle.Width = 22
+                $handle.Height = 50
+                $dots.LayoutTransform = New-Object System.Windows.Media.RotateTransform(90)
+            }
+            Else{
+                $handle.Width = 100
+                $handle.Height = 22
+                $dots.LayoutTransform = [System.Windows.Media.Transform]::Identity
+            }
+        }
+
         Function Set-MenuPosition{
             Param(
                 $Runspace,
@@ -2221,6 +2805,7 @@ Function New-PSDStartLoaderPrestartMenu
                     $Runspace.Window.Top = $([System.Windows.SystemParameters]::WorkArea.Height-$Runspace.Window.Height)-15
                 }
             }
+            Set-DragHandleShape -Runspace $Runspace -Horizontal ($Runspace.stackButtons.Orientation -eq 'Horizontal')
         }
 
         #put menu in correct position on load
@@ -2243,11 +2828,6 @@ Function New-PSDStartLoaderPrestartMenu
 
             If(-Not($syncHash.DartTools)){
                 $syncHash.btnDartPE.Visibility = 'Collapsed'
-            }
-
-            #check to see if cmtrace exists
-            If(-Not($syncHash.CmtracePath)){
-                $syncHash.btnOpenPSDLog.Visibility = 'Collapsed'
             }
         }
 
@@ -2284,26 +2864,43 @@ Function New-PSDStartLoaderPrestartMenu
             }
         })
 
-        #action for poshwindow button
-        $syncHash.btnOpenPSDLog.Add_Click({
-            #check to see if psd.log exists
-            If(Test-Path $syncHash.LogPath){
-                $StartArg = @{
-                    ArgumentList=$syncHash.LogPath
-                    WindowStyle='Normal'
-                    PassThru=$true
-                }
-            }
-            Else{
-                $StartArg = @{
-                    WindowStyle='Normal'
-                    PassThru=$true
-                }
-            }
+        #the debug console is only offered with PSDDebug=YES
+        If($syncHash.DebugMode){
+            $syncHash.btnOpenDebugConsole.Visibility = 'Visible'
+        }
 
-            #run cmtrace is found
-            If($LogTool = $syncHash.CmtracePath){
-                $syncHash.OpenPSDLog = Start-Process $LogTool @StartArg
+        #action for debug console button
+        $syncHash.btnOpenDebugConsole.Add_Click({
+            param($sender, $eventArgs)
+            # One console at a time: the button stays disabled until the console is closed
+            $sender.IsEnabled = $false
+            try {
+                # The console opens in its own runspace and returns at once, so Continue is still available while it is open
+                $syncHash.DebugConsoleMenu = Invoke-Command -ScriptBlock $syncHash.DebugConsoleWindow
+
+                $syncHash.DebugConsoleTimer = New-Object System.Windows.Threading.DispatcherTimer
+                $syncHash.DebugConsoleTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+                $syncHash.DebugConsoleTimer.Add_Tick({
+                    $console = $syncHash.DebugConsoleMenu
+                    # The console was closed: offer the button again
+                    if (($console.isClosed -or $console.Failed) -and -not $syncHash.btnOpenDebugConsole.IsEnabled) {
+                        $syncHash.btnOpenDebugConsole.IsEnabled = $true
+                    }
+                    # Release the console's runspace once it has really finished
+                    $state = if ($console.PowerShell) { [string]$console.PowerShell.InvocationStateInfo.State } else { 'Completed' }
+                    if ($state -in 'Completed', 'Failed', 'Stopped') {
+                        $syncHash.DebugConsoleTimer.Stop()
+                        try {
+                            if ($console.PowerShell) { $console.PowerShell.Dispose() }
+                            if ($console.Runspace) { $console.Runspace.Close(); $console.Runspace.Dispose() }
+                        }
+                        catch { }
+                    }
+                })
+                $syncHash.DebugConsoleTimer.Start()
+            }
+            catch {
+                $sender.IsEnabled = $true
             }
         })
 
@@ -3420,6 +4017,7 @@ $exportModuleMemberParams = @{
         'Show-PSDStartLoaderDiskViewerWindow'
         'Show-PSDStartLoaderDiskCleanWindow'
         'Show-PSDStartLoaderNetCfgWindow'
+        'Show-PSDStartLoaderDebugConsole'
         'Close-PSDStartLoader'
     )
 }
